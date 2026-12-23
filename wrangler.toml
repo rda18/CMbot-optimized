@@ -1,10 +1,11 @@
 name = "cmbot-optimized"
 main = "worker.js"
 compatibility_date = "2025-05-19"
+workers_dev = true
+
+[observability]
+enabled = true
 
 [[kv_namespaces]]
 binding = "PMBOT"
 id = "36106534f04a404f809a59d189665ef6"
-
-# Secrets (wrangler secret put): ENV_BOT_TOKEN ENV_BOT_SECRET ENV_ADMIN_UID
-# ENV_TURNSTILE_SITE_KEY ENV_TURNSTILE_SECRET_KEY

@@ -2,6 +2,7 @@ name = "cmbot-optimized"
 main = "worker.js"
 compatibility_date = "2025-05-19"
 workers_dev = true
+routes = [{ pattern = "bot.shopnityam.eu.org", custom_domain = true }]
 
 [observability]
 enabled = true

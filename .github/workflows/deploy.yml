@@ -8,6 +8,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Diagnose worker load and root handler
+        run: |
+          node --check worker.js
+          node --input-type=module -e "const m=await import('./worker.js'); console.log('loaded',Object.keys(m.default||{})); const env={PMBOT:{get:async()=>null,put:async()=>{},delete:async()=>{}}}; const r=await m.default.fetch(new Request('https://example.com/'),env,{waitUntil:(p)=>p}); console.log('root',r.status,await r.text());"
       - uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}

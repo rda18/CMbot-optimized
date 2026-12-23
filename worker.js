@@ -1,13 +1,31 @@
 /**
- * CM Bot Platform - Optimized Worker (每条消息均发送访客资料卡)
+ * CM Bot Platform - Optimized Worker v4.3 (访客资料卡每小时节流)
  * * 修复说明：
  * 之前的验证 Key 是 `verified-{uid}` (全局共享)。
  * 现在改为 `verified-{routeId}-{uid}` (每个机器人独立)。
  * 这样新创建的机器人不会继承用户在旧机器人上的验证状态。
  */
 
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'Cache-Control': 'no-store',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+  'Cross-Origin-Opener-Policy': 'same-origin'
+};
+function withSecurityHeaders(response) {
+  const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) headers.set(k, v);
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
 export default {
   async fetch(request, env, ctx) {
+    return withSecurityHeaders(await routeRequest(request, env, ctx));
+  }
+};
+
+async function routeRequest(request, env, ctx) {
     const url = new URL(request.url);
     
     // 1. 主机器人 Webhook (平台入口)
@@ -32,10 +50,9 @@ export default {
       return handleVerifySubmit(request, env);
     } 
     else {
-      return new Response('PM Bot Platform Running (v4.2-optimized - Minimal Detailed Guest UI)...');
+      return new Response('PM Bot Platform Running (v4.3-optimized)...');
     }
-  }
-};
+}
 
 // --- 配置区域 ---
 const NOTIFY_INTERVAL = 3600 * 1000; 
@@ -46,7 +63,14 @@ const DEFAULT_TTL = 30 * 24 * 60 * 60;
 // 它是加速层，不是持久化层，也不能保证跨地区强一致。
 const verifiedMemory = new Map();
 const pendingVerifyMemory = new Map();
-let fraudDbMemory = { value: null, expiresAt: 0 };
+const routeConfigMemory = new Map();   // routeId -> {config, expiresAt} 30s, 与 KV cacheTtl 一致
+const blockedMemory = new Map();       // key -> {blocked, expiresAt} 5min
+const guestMemory = new Map();         // guestKey -> {record, persistedAt}
+const cardMemory = new Map();          // routeId:uid -> last card ts (isolate 内)
+const dedupMemory = new Set();
+const consumedNonceMemory = new Map(); // nonce -> expiresAt, 同 isolate 内原子消费
+const statsMemory = new Map();         // statsKey -> pending delta
+let fraudDbMemory = { value: null, expiresAt: 0 }; // value: Set<string>, 解析一次缓存
 const MEMORY_CACHE_MAX = 5000;
 
 function memorySet(map, key, value) {
@@ -81,7 +105,8 @@ async function getFraudDatabase() {
   if (fraudDbMemory.value && fraudDbMemory.expiresAt > now) return fraudDbMemory.value;
   const response = await fetch(fraudDbUrl, { cf: { cacheTtl: 3600, cacheEverything: true } });
   if (!response.ok) throw new Error(`Fraud database HTTP ${response.status}`);
-  const value = await response.text();
+  const text = await response.text();
+  const value = new Set(text.split(/\r?\n/).map(x => x.trim()).filter(Boolean));
   fraudDbMemory = { value, expiresAt: now + 60 * 60 * 1000 };
   return value;
 }
@@ -112,7 +137,36 @@ function uuidv4() { return crypto.randomUUID(); }
 function timingSafeEqual(a,b){a=String(a??'');b=String(b??'');if(a.length!==b.length||!a)return false;let d=0;for(let i=0;i<a.length;i++)d|=a.charCodeAt(i)^b.charCodeAt(i);return d===0;}
 function escapeMarkdown(v){return String(v??'').replace(/([_*`\[\]])/g,'\\$1');}
 async function parseUpdate(request){try{return await request.json();}catch{return null;}}
-async function isDuplicate(env,scope,update){if(!update||update.update_id==null)return false;const k=`dedup:${scope}:${update.update_id}`;if(await env.PMBOT.get(k))return true;await env.PMBOT.put(k,'1',{expirationTtl:86400});return false;}
+async function isDuplicate(env,scope,update){
+  if(!update||update.update_id==null)return false;
+  const k=`dedup:${scope}:${update.update_id}`;
+  if(dedupMemory.has(k))return true;
+  dedupMemory.add(k);
+  if(dedupMemory.size>MEMORY_CACHE_MAX)dedupMemory.delete(dedupMemory.values().next().value);
+  if(await env.PMBOT.get(k))return true;
+  await env.PMBOT.put(k,'1',{expirationTtl:86400});
+  return false;
+}
+// 统计近似计数: isolate 内累积, 满 10 或距上次落盘 >60s 且有新消息时才读写 KV, 减少每条消息 1 读+1 写
+const statsFlushAt = new Map();
+function bumpStat(env, ctx, key) {
+  const pending = (statsMemory.get(key) || 0) + 1;
+  const last = statsFlushAt.get(key) || 0;
+  if (pending < 10 && Date.now() - last < 60000) { statsMemory.set(key, pending); return; }
+  statsMemory.set(key, 0); statsFlushAt.set(key, Date.now());
+  ctx.waitUntil((async () => {
+    const count = Number(await env.PMBOT.get(key) || 0);
+    await env.PMBOT.put(key, String(count + pending));
+  })().catch(() => {}));
+}
+// 有限并发 map, 管理后台批量 KV 读取/删除用
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length); let i = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (i < items.length) { const idx = i++; out[idx] = await fn(items[idx], idx); }
+  }));
+  return out;
+}
 
 function apiUrl(method, token, params = null) {
   let query = params ? '?' + new URLSearchParams(params).toString() : '';
@@ -161,14 +215,6 @@ async function copyMessage(token, toChatId, fromChatId, messageId, options = {})
     from_chat_id: fromChatId,
     message_id: messageId,
     ...options
-  });
-}
-
-async function forwardMessage(token, toChatId, fromChatId, messageId) {
-  return requestTelegram('forwardMessage', token, {
-    chat_id: toChatId,
-    from_chat_id: fromChatId,
-    message_id: messageId
   });
 }
 
@@ -275,7 +321,7 @@ async function handleMainBotWebhook(request, env, ctx) {
         const routeId = data.slice(pause ? 'admin_pause_'.length : 'admin_resume_'.length);
         const raw = await env.PMBOT.get(`platform:route:${routeId}`);
         if (raw) {
-            const cfg = JSON.parse(raw); cfg.paused = pause;
+            const cfg = JSON.parse(raw); cfg.paused = pause; routeConfigMemory.delete(routeId);
             await env.PMBOT.put(`platform:route:${routeId}`, JSON.stringify(cfg));
             await answerCallbackQuery(MAIN_TOKEN, cq.id, pause ? '机器人已暂停' : '机器人已恢复', true);
         } else await answerCallbackQuery(MAIN_TOKEN, cq.id, '机器人记录不存在', true);
@@ -319,7 +365,7 @@ async function handleMainBotWebhook(request, env, ctx) {
         const block = data.startsWith('agb_');
         const m = data.match(/^ag[bu]_(.+)_(-?\d+)$/); const routeId = m ? m[1] : ''; const guestId = m ? m[2] : '';
         const key = `isblocked-${routeId}-${guestId}`;
-        if (block) await env.PMBOT.put(key, 'true'); else await env.PMBOT.delete(key);
+        if (block) await env.PMBOT.put(key, 'true'); else await env.PMBOT.delete(key); memorySet(blockedMemory, `${routeId}:${guestId}`, { blocked: block, expiresAt: Date.now() + 300000 });
         await answerCallbackQuery(MAIN_TOKEN, cq.id, block ? '访客已屏蔽' : '访客已解封', true);
         const page = await getGuestDetailUI(env, routeId, guestId);
         await editMessageText(MAIN_TOKEN, chatId, cq.message.message_id, page.text, { parse_mode: 'HTML', reply_markup: page.markup });
@@ -453,13 +499,14 @@ async function handleMainBotWebhook(request, env, ctx) {
     };
 
     await env.PMBOT.put(`platform:route:${routeId}`, JSON.stringify(botConfig));
+    memorySet(routeConfigMemory, routeId, { config: botConfig, expiresAt: Date.now() + 30000 });
     // 新增按用户-机器人关系索引；保留旧 platform:user:{uid} 键供旧数据兼容
     await env.PMBOT.put(`platform:owner:${chatId}:route:${routeId}`, '1');
     const ownerKey = `platform:user:${chatId}`;
     const ownerRaw = await env.PMBOT.get(ownerKey, { type: 'json' });
     const oldRoutes = ownerRaw ? (Array.isArray(ownerRaw.routes) ? ownerRaw.routes : (ownerRaw.routeId ? [ownerRaw.routeId] : [])) : [];
     if (!oldRoutes.includes(routeId)) oldRoutes.push(routeId);
-    await env.PMBOT.put(ownerKey, JSON.stringify({ owner_id: chatId, routes: oldRoutes, routeId: oldRoutes[0] || routeId, token: botConfig.token, bot_username: botConfig.bot_username, created_at: botConfig.created_at }));
+    await env.PMBOT.put(ownerKey, JSON.stringify({ owner_id: chatId, routes: oldRoutes, routeId: oldRoutes[0] || routeId, bot_username: botConfig.bot_username, created_at: botConfig.created_at })); // 旧索引不再重复存 Token
     
     const totalBotsKey = 'stats:platform:total_bots';
     ctx.waitUntil((async () => {
@@ -501,12 +548,17 @@ async function handleManagedBotWebhook(request, env, ctx, routeId) {
     return new Response('Invalid route', { status: 400 });
   }
 
-  const configStr = await env.PMBOT.get(`platform:route:${routeId}`, { cacheTtl: 30 });
-  if (!configStr) return new Response('Bot not found', { status: 404 });
-
   let config;
-  try { config = JSON.parse(configStr); }
-  catch { return new Response('Invalid bot config', { status: 500 }); }
+  const cachedRoute = routeConfigMemory.get(routeId);
+  if (cachedRoute && cachedRoute.expiresAt > Date.now()) {
+    config = cachedRoute.config;
+  } else {
+    const configStr = await env.PMBOT.get(`platform:route:${routeId}`, { cacheTtl: 30 });
+    if (!configStr) return new Response('Bot not found', { status: 404 });
+    try { config = JSON.parse(configStr); }
+    catch { return new Response('Invalid bot config', { status: 500 }); }
+    memorySet(routeConfigMemory, routeId, { config, expiresAt: Date.now() + 30000 });
+  }
   if (typeof config.enable_verify === 'undefined') config.enable_verify = true;
   if (config.secret && !timingSafeEqual(request.headers.get('X-Telegram-Bot-Api-Secret-Token'),config.secret)) {
     return new Response('Unauthorized', { status: 403 });
@@ -529,11 +581,11 @@ async function handleManagedBotWebhook(request, env, ctx, routeId) {
 
     if (data.startsWith('block_')) {
       const targetId = data.slice('block_'.length);
-      await env.PMBOT.put(`isblocked-${routeId}-${targetId}`, 'true');
+      await env.PMBOT.put(`isblocked-${routeId}-${targetId}`, 'true'); memorySet(blockedMemory, `${routeId}:${targetId}`, { blocked: true, expiresAt: Date.now() + 300000 });
       await answerCallbackQuery(TOKEN, cq.id, `🚫 用户 ${targetId} 已屏蔽`, true);
     } else if (data.startsWith('unblock_')) {
       const targetId = data.slice('unblock_'.length);
-      await env.PMBOT.delete(`isblocked-${routeId}-${targetId}`);
+      await env.PMBOT.delete(`isblocked-${routeId}-${targetId}`); memorySet(blockedMemory, `${routeId}:${targetId}`, { blocked: false, expiresAt: Date.now() + 300000 });
       await answerCallbackQuery(TOKEN, cq.id, `✅ 用户 ${targetId} 已解封`, true);
     } else if (data === 'reply_placeholder') {
       await answerCallbackQuery(TOKEN, cq.id);
@@ -557,12 +609,12 @@ async function handleManagedBotWebhook(request, env, ctx, routeId) {
 
       if (guestChatId) {
         if (text.startsWith('/block')) {
-          await env.PMBOT.put(`isblocked-${routeId}-${guestChatId}`, 'true');
+          await env.PMBOT.put(`isblocked-${routeId}-${guestChatId}`, 'true'); memorySet(blockedMemory, `${routeId}:${guestChatId}`, { blocked: true, expiresAt: Date.now() + 300000 });
           await sendMessage(TOKEN, OWNER_ID, `🚫 已屏蔽用户 ${guestChatId}`);
           return new Response('Ok');
         }
         if (text.startsWith('/unblock')) {
-          await env.PMBOT.delete(`isblocked-${routeId}-${guestChatId}`);
+          await env.PMBOT.delete(`isblocked-${routeId}-${guestChatId}`); memorySet(blockedMemory, `${routeId}:${guestChatId}`, { blocked: false, expiresAt: Date.now() + 300000 });
           await sendMessage(TOKEN, OWNER_ID, `✅ 已解除屏蔽 ${guestChatId}`);
           return new Response('Ok');
         }
@@ -581,11 +633,19 @@ async function handleManagedBotWebhook(request, env, ctx, routeId) {
 
   // === B. 普通访客 (Guest) ===
   // 屏蔽状态并行读取。KV 值统一按字符串处理，兼容旧版 true/false 值。
-  const [routeBlocked, legacyBlocked] = await Promise.all([
-    env.PMBOT.get(`isblocked-${routeId}-${chatIdText}`, { cacheTtl: 30 }),
-    env.PMBOT.get(`isblocked-${chatIdText}`, { cacheTtl: 30 })
-  ]);
-  const isBlocked = [routeBlocked, legacyBlocked].some(v => v === 'true' || v === '1');
+  const blockedCacheKey = `${routeId}:${chatIdText}`;
+  const cachedBlocked = blockedMemory.get(blockedCacheKey);
+  let isBlocked;
+  if (cachedBlocked && cachedBlocked.expiresAt > Date.now()) {
+    isBlocked = cachedBlocked.blocked;
+  } else {
+    const [routeBlocked, legacyBlocked] = await Promise.all([
+      env.PMBOT.get(`isblocked-${routeId}-${chatIdText}`, { cacheTtl: 30 }),
+      env.PMBOT.get(`isblocked-${chatIdText}`, { cacheTtl: 30 })
+    ]);
+    isBlocked = [routeBlocked, legacyBlocked].some(v => v === 'true' || v === '1');
+    memorySet(blockedMemory, blockedCacheKey, { blocked: isBlocked, expiresAt: Date.now() + 300000 });
+  }
   if (isBlocked) {
     await sendMessage(TOKEN, chatId, '🚫 **您已被管理员屏蔽**', { parse_mode: 'Markdown' });
     return new Response('Ok');
@@ -593,11 +653,7 @@ async function handleManagedBotWebhook(request, env, ctx, routeId) {
 
   // /start 仍展示欢迎语，不将 /start 当作验证成功，也不转发给管理员。
   if (text === '/start') {
-    const statsKey = `stats:${routeId}:users`;
-    ctx.waitUntil((async () => {
-      const count = Number(await env.PMBOT.get(statsKey) || 0);
-      await env.PMBOT.put(statsKey, String(count + 1));
-    })().catch(() => {}));
+    bumpStat(env, ctx, `stats:${routeId}:users`);
 
     const welcome = config.welcome_msg || `
 👋 **您好！这里是私聊机器人**
@@ -632,17 +688,17 @@ async function handleManagedBotWebhook(request, env, ctx, routeId) {
         const firstName = msg.from?.first_name || 'User';
         const username = msg.from?.username ? `(@${msg.from.username})` : '';
         const verifyNonce = uuidv4();
-        const expiresAt = Date.now() + 10 * 60 * 1000;
+        const expiresAt = Date.now() + 5 * 60 * 1000;
         const verifyLink = `${workerOrigin}/verify?uid=${encodeURIComponent(chatIdText)}&routeId=${encodeURIComponent(routeId)}&nonce=${encodeURIComponent(verifyNonce)}&name=${encodeURIComponent(firstName)}&user=${encodeURIComponent(username)}`;
         pending = { nonce: verifyNonce, verifyLink, expiresAt, lastSentAt: 0 };
-        await env.PMBOT.put(`verify:nonce:${verifyNonce}`, JSON.stringify({ uid: chatIdText, routeId }), { expirationTtl: 600 });
+        await env.PMBOT.put(`verify:nonce:${verifyNonce}`, JSON.stringify({ uid: chatIdText, routeId }), { expirationTtl: 300 });
         createdPending = true;
       }
 
       const shouldSendChallenge = createdPending || !pending.lastSentAt || (Date.now() - pending.lastSentAt > 45 * 1000);
       if (shouldSendChallenge) {
         pending.lastSentAt = Date.now();
-        await env.PMBOT.put(pendingKey, JSON.stringify(pending), { expirationTtl: 600 });
+        await env.PMBOT.put(pendingKey, JSON.stringify(pending), { expirationTtl: 300 });
         memorySet(pendingVerifyMemory, pendingKey, pending);
         await sendMessage(TOKEN, chatId, '🛡 <b>安全验证 (Security Check)</b>\n\n为了防止垃圾信息，请点击下方框体验证。\nPlease verify you are human to continue.', {
           parse_mode: 'HTML',
@@ -657,8 +713,10 @@ async function handleManagedBotWebhook(request, env, ctx, routeId) {
 
   // 只有通过验证的普通消息才更新访客资料和转发。
   const guestKey = `platform:guest:${routeId}:${chatIdText}`;
-  let guestRecord = await env.PMBOT.get(guestKey, { type: 'json', cacheTtl: 30 });
   const now = Date.now();
+  const cachedGuest = guestMemory.get(guestKey);
+  let guestRecord = cachedGuest?.record || await env.PMBOT.get(guestKey, { type: 'json', cacheTtl: 30 });
+  const isNewGuest = !guestRecord;
   if (!guestRecord) {
     guestRecord = {
       routeId,
@@ -675,31 +733,37 @@ async function handleManagedBotWebhook(request, env, ctx, routeId) {
   guestRecord.username = msg.from?.username || guestRecord.username || '';
   guestRecord.last_seen = now;
   guestRecord.messages = Number(guestRecord.messages || 0) + 1;
-  // 访客资料写入放到后台，不阻塞消息转发；该计数在并发消息下属于近似统计。
-  ctx.waitUntil(env.PMBOT.put(guestKey, JSON.stringify(guestRecord)).catch(() => {}));
+  // 访客资料: isolate 内缓存, 新访客/资料变化/距上次落盘>5min/每 10 条才写 KV (近似统计, 不阻塞转发)
+  const profileChanged = guestRecord._fn !== guestRecord.first_name || guestRecord._un !== guestRecord.username;
+  guestRecord._fn = guestRecord.first_name; guestRecord._un = guestRecord.username;
+  const lastPersisted = cachedGuest?.persistedAt || 0;
+  const shouldPersist = isNewGuest || profileChanged || now - lastPersisted > 300000 || guestRecord.messages % 10 === 0;
+  memorySet(guestMemory, guestKey, { record: guestRecord, persistedAt: shouldPersist ? now : lastPersisted });
+  if (shouldPersist) ctx.waitUntil(env.PMBOT.put(guestKey, JSON.stringify({ ...guestRecord, _fn: undefined, _un: undefined })).catch(() => {}));
 
   const copyResp = await copyMessage(TOKEN, OWNER_ID, chatId, msg.message_id);
-  if (!copyResp || !copyResp.ok || !copyResp.result?.message_id) return new Response('Ok');
+  if (!copyResp || !copyResp.ok || !copyResp.result?.message_id) {
+    ctx.waitUntil(sendMessage(TOKEN, chatId, '⚠️ 消息发送失败，请稍后重试。').catch(() => {}));
+    return new Response('Ok');
+  }
+  bumpStat(env, ctx, `stats:${routeId}:msgs`);
 
-  const statsKey = `stats:${routeId}:msgs`;
-  ctx.waitUntil((async () => {
-    const count = Number(await env.PMBOT.get(statsKey) || 0);
-    await env.PMBOT.put(statsKey, String(count + 1));
-  })().catch(() => {}));
-
-  // 消息映射增加 routeId，避免不同托管机器人产生相同 message_id 时串线。
-  // 同时写入旧 Key，便于旧版流程/数据过渡。
+  // 消息映射只写带 routeId 的新 Key (旧 Key 仅保留读取回退, 不再双写)
   const mappingTtl = 60 * 60 * 48;
   const mappingValue = String(chatId);
-  await Promise.all([
-    env.PMBOT.put(`msg-map-${routeId}-${copyResp.result.message_id}`, mappingValue, { expirationTtl: mappingTtl }),
-    env.PMBOT.put(`msg-map-${copyResp.result.message_id}`, mappingValue, { expirationTtl: mappingTtl })
-  ]);
+  await env.PMBOT.put(`msg-map-${routeId}-${copyResp.result.message_id}`, mappingValue, { expirationTtl: mappingTtl });
 
-  // 每条访客消息都发送一张独立资料卡，方便管理员逐条查看和回复。
-  // 资料卡发送放在 waitUntil 后台执行，不阻塞 Telegram Webhook 对消息的确认。
-  // 每张资料卡都写入独立消息映射，因此回复任意一张卡片都会发回同一访客。
+  // 访客资料卡按 NOTIFY_INTERVAL (1h) 节流: 同一访客每小时最多一张, 回复原始转发消息不受影响。
+  // isolate 内存先行, KV 标记键存在即跳过 (TTL=节流窗口); 仅真正发卡时写一次 KV。
   ctx.waitUntil((async () => {
+    const cardKey = `${routeId}:${chatIdText}`;
+    const lastCard = cardMemory.get(cardKey) || 0;
+    if (Date.now() - lastCard < NOTIFY_INTERVAL) return;
+    if (await env.PMBOT.get(`card:last:${routeId}:${chatIdText}`, { cacheTtl: 30 })) {
+      cardMemory.set(cardKey, Date.now()); return;
+    }
+    cardMemory.set(cardKey, Date.now());
+    await env.PMBOT.put(`card:last:${routeId}:${chatIdText}`, '1', { expirationTtl: Math.floor(NOTIFY_INTERVAL / 1000) });
     const userDisplayName = `${msg.from?.first_name || ''} ${msg.from?.last_name || ''}`.trim() || '访客';
     const usernameText = msg.from?.username ? `@${escapeHtml(msg.from.username)}` : '未设置';
     const firstSeenText = new Date(guestRecord.first_seen || now).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
@@ -734,10 +798,7 @@ async function handleManagedBotWebhook(request, env, ctx, routeId) {
     });
 
     if (guestCardResp?.ok && guestCardResp.result?.message_id) {
-      await Promise.all([
-        env.PMBOT.put(`msg-map-${routeId}-${guestCardResp.result.message_id}`, mappingValue, { expirationTtl: mappingTtl }),
-        env.PMBOT.put(`msg-map-${guestCardResp.result.message_id}`, mappingValue, { expirationTtl: mappingTtl })
-      ]);
+      await env.PMBOT.put(`msg-map-${routeId}-${guestCardResp.result.message_id}`, mappingValue, { expirationTtl: mappingTtl });
     }
   })().catch(() => {}));
 
@@ -768,14 +829,13 @@ async function listAllKeys(env, prefix, cap = 1000) {
 
 async function getAllRoutes(env) {
   const keys = await listAllKeys(env, 'platform:route:', 5000);
-  const rows = [];
-  for (const item of keys) {
+  const rows = await mapLimit(keys, 20, async (item) => {
     const routeId = item.name.slice('platform:route:'.length);
     const raw = await env.PMBOT.get(item.name);
-    if (!raw) continue;
-    try { rows.push({ routeId, config: JSON.parse(raw) }); } catch {}
-  }
-  return rows;
+    if (!raw) return null;
+    try { return { routeId, config: JSON.parse(raw) }; } catch { return null; }
+  });
+  return rows.filter(Boolean);
 }
 
 async function getManagedOwnersUI(env, pageNo = 0) {
@@ -792,11 +852,12 @@ async function getManagedOwnersUI(env, pageNo = 0) {
   const slice = all.slice(page*pageSize,(page+1)*pageSize);
   let text = `👥 <b>托管用户列表</b>\n用户数：${all.length}｜机器人：${routes.length}\n页码：${page+1}/${totalPages}\n\n`;
   const rows = [];
-  for (const [uid, bots] of slice) {
-    const banned = !!(await env.PMBOT.get(`platform:banned:${uid}`));
+  const bannedFlags = await Promise.all(slice.map(([uid]) => env.PMBOT.get(`platform:banned:${uid}`)));
+  slice.forEach(([uid, bots], idx) => {
+    const banned = !!bannedFlags[idx];
     text += `${banned?'⛔️':'🟢'} <code>${escapeHtml(uid)}</code>｜${bots.length} 个机器人\n`;
     rows.push([{ text: `${banned?'⛔':'👤'} ${uid} (${bots.length})`, callback_data: `admin_owner_${uid}` }]);
-  }
+  });
   if (!slice.length) text += '暂无托管用户记录。\n';
   const nav=[]; if(page>0) nav.push({text:'⬅️ 上一页',callback_data:`admin_owner_page_${page-1}`}); if(page<totalPages-1) nav.push({text:'下一页 ➡️',callback_data:`admin_owner_page_${page+1}`}); if(nav.length) rows.push(nav);
   rows.push([{text:'🔍 搜索用户',callback_data:'admin_search_owner'},{text:'🔙 返回后台',callback_data:'admin_refresh'}]);
@@ -804,8 +865,9 @@ async function getManagedOwnersUI(env, pageNo = 0) {
 }
 
 async function getOwnerDetailUI(env, uid) {
-  const routes = (await getAllRoutes(env)).filter(x=>String(x.config.owner_id)===String(uid));
-  const banned = !!(await env.PMBOT.get(`platform:banned:${uid}`));
+  const [allRoutes, bannedRaw] = await Promise.all([getAllRoutes(env), env.PMBOT.get(`platform:banned:${uid}`)]);
+  const routes = allRoutes.filter(x=>String(x.config.owner_id)===String(uid));
+  const banned = !!bannedRaw;
   let text = `👤 <b>托管用户详情</b>\nUID：<code>${escapeHtml(uid)}</code>\n接入权限：${banned?'⛔️ 已禁止':'🟢 正常'}\n托管机器人：${routes.length}\n\n`;
   const rows=[];
   for (const row of routes) {
@@ -830,7 +892,8 @@ async function getRouteDetailUI(env, routeId) {
 async function getGuestRoutesUI(env,pageNo=0) {
   const routes=await getAllRoutes(env); const pageSize=8; const totalPages=Math.max(1,Math.ceil(routes.length/pageSize)); const page=Math.min(Math.max(0,pageNo),totalPages-1);
   const slice=routes.slice(page*pageSize,(page+1)*pageSize); let text=`💬 <b>访客管理</b>\n托管机器人：${routes.length}\n页码：${page+1}/${totalPages}\n\n`; const rows=[];
-  for(const r of slice){const n=(await listAllKeys(env,`platform:guest:${r.routeId}:`,5000)).length;text+=`🤖 @${escapeHtml(r.config.bot_username||'unknown')}｜${n} 位访客\n`;rows.push([{text:`@${r.config.bot_username||r.routeId} (${n})`,callback_data:`admin_guests_for_${r.routeId}`}]);}
+  const guestCounts=await mapLimit(slice,10,async r=>(await listAllKeys(env,`platform:guest:${r.routeId}:`,5000)).length);
+  slice.forEach((r,idx)=>{const n=guestCounts[idx];text+=`🤖 @${escapeHtml(r.config.bot_username||'unknown')}｜${n} 位访客\n`;rows.push([{text:`@${r.config.bot_username||r.routeId} (${n})`,callback_data:`admin_guests_for_${r.routeId}`}]);});
   const nav=[];if(page>0)nav.push({text:'⬅️ 上一页',callback_data:`admin_guest_routes_${page-1}`});if(page<totalPages-1)nav.push({text:'下一页 ➡️',callback_data:`admin_guest_routes_${page+1}`});if(nav.length)rows.push(nav);rows.push([{text:'🔍 搜索访客',callback_data:'admin_search_guest'},{text:'🔙 返回后台',callback_data:'admin_refresh'}]);
   return {text,markup:{inline_keyboard:rows}};
 }
@@ -838,13 +901,14 @@ async function getGuestRoutesUI(env,pageNo=0) {
 async function getRouteGuestsUI(env,routeId,pageNo=0) {
   const raw=await env.PMBOT.get(`platform:route:${routeId}`);if(!raw)return {text:'机器人不存在。',markup:{inline_keyboard:[[{text:'返回',callback_data:'admin_guests'}]]}};
   const c=JSON.parse(raw);const keys=await listAllKeys(env,`platform:guest:${routeId}:`,5000);const pageSize=8,totalPages=Math.max(1,Math.ceil(keys.length/pageSize)),page=Math.min(Math.max(0,pageNo),totalPages-1);const slice=keys.slice(page*pageSize,(page+1)*pageSize);let text=`💬 <b>@${escapeHtml(c.bot_username||'unknown')} 的访客</b>\n访客数：${keys.length}｜页码：${page+1}/${totalPages}\n\n`;const rows=[];
-  for(const k of slice){const g=await env.PMBOT.get(k.name,{type:'json'});if(!g)continue;const id=String(g.guest_id||k.name.split(':').pop());text+=`👤 ${escapeHtml(g.first_name||'访客')}｜<code>${escapeHtml(id)}</code>｜${g.messages||0} 条\n`;rows.push([{text:`${g.first_name||'访客'} · ${id}`,callback_data:`agd_${routeId}_${id}`}]);}
+  const guestRows=await mapLimit(slice,10,k=>env.PMBOT.get(k.name,{type:'json'}));
+  slice.forEach((k,idx)=>{const g=guestRows[idx];if(!g)return;const id=String(g.guest_id||k.name.split(':').pop());text+=`👤 ${escapeHtml(g.first_name||'访客')}｜<code>${escapeHtml(id)}</code>｜${g.messages||0} 条\n`;rows.push([{text:`${g.first_name||'访客'} · ${id}`,callback_data:`agd_${routeId}_${id}`}]);});
   const nav=[];if(page>0)nav.push({text:'⬅️ 上一页',callback_data:`admin_guest_page_${routeId}_${page-1}`});if(page<totalPages-1)nav.push({text:'下一页 ➡️',callback_data:`admin_guest_page_${routeId}_${page+1}`});if(nav.length)rows.push(nav);rows.push([{text:'🔙 机器人详情',callback_data:`admin_route_${routeId}`}]);return {text,markup:{inline_keyboard:rows}};
 }
 
 async function getGuestDetailUI(env,routeId,guestId) {
-  const g=await env.PMBOT.get(`platform:guest:${routeId}:${guestId}`,{type:'json'});const raw=await env.PMBOT.get(`platform:route:${routeId}`);if(!g||!raw)return {text:'访客记录不存在。',markup:{inline_keyboard:[[{text:'返回访客列表',callback_data:`admin_guests_for_${routeId}`}]]}};
-  const blocked=!!(await env.PMBOT.get(`isblocked-${routeId}-${guestId}`));const c=JSON.parse(raw);const text=`👤 <b>访客详情</b>\n姓名：${escapeHtml(`${g.first_name||''} ${g.last_name||''}`.trim()||'未知')}\n用户名：@${escapeHtml(g.username||'无')}\nUID：<code>${escapeHtml(guestId)}</code>\n机器人：@${escapeHtml(c.bot_username||'unknown')}\n消息数：${g.messages||0}\n首次联系：${new Date(g.first_seen||0).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})}\n最近联系：${new Date(g.last_seen||0).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})}\n状态：${blocked?'🚫 已屏蔽':'🟢 正常'}`;
+  const [g,raw,blockedRaw]=await Promise.all([env.PMBOT.get(`platform:guest:${routeId}:${guestId}`,{type:'json'}),env.PMBOT.get(`platform:route:${routeId}`),env.PMBOT.get(`isblocked-${routeId}-${guestId}`)]);if(!g||!raw)return {text:'访客记录不存在。',markup:{inline_keyboard:[[{text:'返回访客列表',callback_data:`admin_guests_for_${routeId}`}]]}};
+  const blocked=!!blockedRaw;const c=JSON.parse(raw);const text=`👤 <b>访客详情</b>\n姓名：${escapeHtml(`${g.first_name||''} ${g.last_name||''}`.trim()||'未知')}\n用户名：@${escapeHtml(g.username||'无')}\nUID：<code>${escapeHtml(guestId)}</code>\n机器人：@${escapeHtml(c.bot_username||'unknown')}\n消息数：${g.messages||0}\n首次联系：${new Date(g.first_seen||0).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})}\n最近联系：${new Date(g.last_seen||0).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})}\n状态：${blocked?'🚫 已屏蔽':'🟢 正常'}`;
   return {text,markup:{inline_keyboard:[[{text:blocked?'✅ 解封访客':'🚫 屏蔽访客',callback_data:`${blocked?'agu_':'agb_'}${routeId}_${guestId}`}],[{text:'🔙 访客列表',callback_data:`admin_guests_for_${routeId}`}]]}};
 }
 
@@ -854,17 +918,28 @@ async function searchOwnersUI(env,query) {
 }
 
 async function searchGuestsUI(env,query) {
-  const q=query.toLowerCase();const routes=await getAllRoutes(env);let found=[];for(const r of routes){const keys=await listAllKeys(env,`platform:guest:${r.routeId}:`,5000);for(const k of keys){const g=await env.PMBOT.get(k.name,{type:'json'});if(!g)continue;const id=String(g.guest_id||'');if(id.includes(q)||String(g.username||'').toLowerCase().includes(q)||String(g.first_name||'').toLowerCase().includes(q)||r.routeId.toLowerCase().includes(q))found.push({routeId:r.routeId,guestId:id,name:g.first_name||'访客',bot:r.config.bot_username||'unknown'});if(found.length>=20)break;}if(found.length>=20)break;}
+  const q=query.toLowerCase();const routes=await getAllRoutes(env);
+  const perRoute=await mapLimit(routes,10,async r=>{
+    const keys=await listAllKeys(env,`platform:guest:${r.routeId}:`,5000);
+    const guests=await mapLimit(keys,20,k=>env.PMBOT.get(k.name,{type:'json'}));
+    const hits=[];
+    for(const g of guests){if(!g)continue;const id=String(g.guest_id||'');
+      if(id.includes(q)||String(g.username||'').toLowerCase().includes(q)||String(g.first_name||'').toLowerCase().includes(q)||r.routeId.toLowerCase().includes(q))
+        hits.push({routeId:r.routeId,guestId:id,name:g.first_name||'访客',bot:r.config.bot_username||'unknown'});}
+    return hits;
+  });
+  const found=perRoute.flat().slice(0,20);
   let text=`🔍 <b>访客搜索结果</b>：${found.length} 条\n关键词：${escapeHtml(query)}\n\n`;const rows=[];for(const g of found){text+=`👤 ${escapeHtml(g.name)}｜${escapeHtml(g.bot)}｜<code>${escapeHtml(g.guestId)}</code>\n`;rows.push([{text:`${g.name} · ${g.guestId}`,callback_data:`agd_${g.routeId}_${g.guestId}`}]);}if(!found.length)text+='没有找到匹配访客。';rows.push([{text:'🔍 重新搜索',callback_data:'admin_search_guest'},{text:'🔙 访客管理',callback_data:'admin_guests'}]);return {text,markup:{inline_keyboard:rows}};
 }
 
-async function deleteManagedRoute(env,routeId) {
+async function deleteManagedRoute(env,routeId) { routeConfigMemory.delete(routeId);
   const raw=await env.PMBOT.get(`platform:route:${routeId}`);if(!raw)return;const c=JSON.parse(raw);
   try{await requestTelegram('deleteWebhook',c.token,{drop_pending_updates:false});}catch{}
   await env.PMBOT.delete(`platform:route:${routeId}`);await env.PMBOT.delete(`platform:owner:${c.owner_id}:route:${routeId}`);
   const ownerKey=`platform:user:${c.owner_id}`;const owner=await env.PMBOT.get(ownerKey,{type:'json'});if(owner){const routes=Array.isArray(owner.routes)?owner.routes.filter(x=>x!==routeId):(owner.routeId&&owner.routeId!==routeId?[owner.routeId]:[]);if(routes.length)await env.PMBOT.put(ownerKey,JSON.stringify({...owner,routes,routeId:routes[0]}));else await env.PMBOT.delete(ownerKey);}
-  for(const prefix of [`platform:guest:${routeId}:`,`stats:${routeId}:`]){for(const k of await listAllKeys(env,prefix,5000))await env.PMBOT.delete(k.name);}
-  for(const prefix of [`verified-${routeId}-`,`isblocked-${routeId}-`]){for(const k of await listAllKeys(env,prefix,5000))await env.PMBOT.delete(k.name);}
+  const prefixes=[`platform:guest:${routeId}:`,`stats:${routeId}:`,`verified-${routeId}-`,`isblocked-${routeId}-`,`card:last:${routeId}:`];
+  const keyGroups=await Promise.all(prefixes.map(prefix=>listAllKeys(env,prefix,5000)));
+  await mapLimit(keyGroups.flat(),20,k=>env.PMBOT.delete(k.name));
   // 旧版消息映射没有 routeId 前缀，不能在删除单个机器人时批量清理，以免影响其他机器人；映射会按原有 48 小时 TTL 自然过期。
   const total=parseInt(await env.PMBOT.get('stats:platform:total_bots')||'0');await env.PMBOT.put('stats:platform:total_bots',String(Math.max(0,total-1)));
 }
@@ -942,7 +1017,7 @@ function handleVerifyPage(url, env) {
   const user = url.searchParams.get('user') || '';
   const SITE_KEY = env.ENV_TURNSTILE_SITE_KEY;
 
-  if (!uid) return new Response('Missing UID', { status: 400 });
+  if (!uid || !/^\d+$/.test(uid)) return new Response('Missing UID', { status: 400 });
 
   const html = `
     <!DOCTYPE html>
@@ -975,7 +1050,7 @@ function handleVerifyPage(url, env) {
             <div class="user-info">当前 Telegram 用户：<b>${escapeHtml(name)} ${escapeHtml(user)}</b></div>
             <form id="verifyForm">
                 <div class="turnstile-wrapper">
-                    <div class="cf-turnstile" data-sitekey="${SITE_KEY}" data-callback="onSuccess" data-language="zh-CN"></div>
+                    <div class="cf-turnstile" data-sitekey="${escapeHtml(SITE_KEY || '')}" data-callback="onSuccess" data-language="zh-CN"></div>
                 </div>
             </form>
             <div id="msg" style="color: #666; font-size: 14px;">请点击上方框体验证...</div>
@@ -1016,7 +1091,10 @@ function handleVerifyPage(url, env) {
     </body>
     </html>
   `;
-  return new Response(html, { headers: { 'Content-Type': 'text/html' } });
+  return new Response(html, { headers: {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline' https://telegram.org https://challenges.cloudflare.com; style-src 'unsafe-inline'; frame-src https://challenges.cloudflare.com; connect-src 'self' https://challenges.cloudflare.com; img-src data:; base-uri 'none'; form-action 'self'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org"
+  } });
 }
 
 async function handleVerifySubmit(request, env) {
@@ -1084,7 +1162,12 @@ async function handleVerifySubmit(request, env) {
     // 配置读取失败时保留默认 30 天 TTL；验证本身已经由 Turnstile 确认成功。
   }
 
-  const verifiedKey = verifiedKeyForSubmit(routeId, uid);
+  // nonce 原子消费: KV 无 CAS, 同 isolate 内同步 check-and-set 防并发重放;
+  // 跨 isolate 严格原子需 Durable Object, 此处配合 Turnstile token 单次有效 + 立即删 KV 键收窄窗口。
+  if (consumedNonceMemory.has(nonce)) return jsonResponse({ success: false, error: 'nonce_replayed' }, 403);
+  consumedNonceMemory.set(nonce, Date.now() + 300000);
+  if (consumedNonceMemory.size > MEMORY_CACHE_MAX) consumedNonceMemory.delete(consumedNonceMemory.keys().next().value);
+  const verifiedKey = verifiedKey(routeId, uid);
   // 先写持久化 KV，再更新本 isolate 内存缓存。
   await env.PMBOT.put(verifiedKey, 'true', { expirationTtl: ttl });
   memorySet(verifiedMemory, verifiedKey, { expiresAt: Date.now() + Math.min(ttl, 5 * 60) * 1000 });
@@ -1102,23 +1185,19 @@ async function handleVerifySubmit(request, env) {
   return jsonResponse({ success: true });
 }
 
-function verifiedKeyForSubmit(routeId, uid) {
-  return `verified-${routeId}-${uid}`;
-}
-
 // 5. 注册主 Webhook
 async function registerMainWebhook(request, url, env) {
   const key=request.headers.get('X-Admin-Key')||url.searchParams.get('key');
   if(!timingSafeEqual(key,env.ENV_BOT_SECRET)) return new Response('Unauthorized',{status:403});
   const webhookUrl = `${url.origin}/endpoint`;
   const r = await requestTelegram('setWebhook', env.ENV_BOT_TOKEN, { url: webhookUrl, secret_token: env.ENV_BOT_SECRET });
-  return new Response(JSON.stringify(r, null, 2));
+  return new Response(JSON.stringify(r, null, 2), { headers: { 'Content-Type': 'application/json; charset=utf-8' } });
 }
 
 async function isFraud(id) {
   try {
     const db = await getFraudDatabase();
-    return new Set(db.split(/\r?\n/).map(x=>x.trim()).filter(Boolean)).has(String(id));
+    return db.has(String(id));
   } catch {
     return false;
   }

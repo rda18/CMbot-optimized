@@ -21,7 +21,8 @@ function withSecurityHeaders(response) {
 
 export default {
   async fetch(request, env, ctx) {
-    return withSecurityHeaders(await routeRequest(request, env, ctx));
+    try { return withSecurityHeaders(await routeRequest(request, env, ctx)); }
+    catch (e) { console.error(e); return withSecurityHeaders(new Response(JSON.stringify({ok:false,error:String(e&&e.message||e)}),{status:500,headers:{'Content-Type':'application/json; charset=utf-8'}})); }
   }
 };
 
@@ -1187,7 +1188,7 @@ async function handleVerifySubmit(request, env) {
 
 // 5. 注册主 Webhook
 async function registerMainWebhook(request, url, env) {
-  const key=request.headers.get('X-Admin-Key')||url.searchParams.get('key');
+  const key=request.headers.get('X-Admin-Key')||url.searchParams.get('key')||url.searchParams.get('secret');
   if(!timingSafeEqual(key,env.ENV_BOT_SECRET)) return new Response('Unauthorized',{status:403});
   const webhookUrl = `${url.origin}/endpoint`;
   const r = await requestTelegram('setWebhook', env.ENV_BOT_TOKEN, { url: webhookUrl, secret_token: env.ENV_BOT_SECRET });

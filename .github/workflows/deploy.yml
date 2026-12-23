@@ -6,12 +6,19 @@ on:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Diagnose worker load and root handler
+      - name: Diagnose in workerd via wrangler dev
         run: |
           node --check worker.js
-          node --input-type=module -e "const m=await import('./worker.js'); console.log('loaded',Object.keys(m.default||{})); const env={PMBOT:{get:async()=>null,put:async()=>{},delete:async()=>{}}}; const r=await m.default.fetch(new Request('https://example.com/'),env,{waitUntil:(p)=>p}); console.log('root',r.status,await r.text());"
+          npx --yes wrangler@4 dev --local --port 8787 --ip 127.0.0.1 > /tmp/dev.log 2>&1 &
+          DEV_PID=$!
+          for i in $(seq 1 30); do curl -s -o /tmp/root.txt -w "root_http=%{http_code}\n" http://127.0.0.1:8787/ && break || sleep 2; done
+          echo "--- root body ---"; cat /tmp/root.txt; echo
+          echo "--- dev log ---"; cat /tmp/dev.log
+          kill $DEV_PID || true
+          grep -q "PM Bot" /tmp/root.txt
       - uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
